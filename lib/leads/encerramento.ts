@@ -28,6 +28,7 @@ import { posicaoDeEntradaNaEtapa } from "@/lib/kanban/entrada-na-etapa";
 import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
 import { moveARecorrenciaNoFecho } from "@/lib/financeiro/recorrencia-do-fecho";
+import { encerraPropostaDeReativacao } from "@/lib/leads/reactivation";
 import {
   camposComAnexo,
   recusaDeCamposObrigatorios,
@@ -116,11 +117,11 @@ function conflitoDeEstado(ctx: HandlerCtx): ApiError {
  * bypassa RLS. Uma função compartilhada que dependesse da RLS do chamador seria
  * segura numa porta e aberta na outra.
  */
-export async function encerraDemanda(
+export async function preparaEncerramentoDemanda(
   supabase: SupabaseClient,
   ctx: HandlerCtx,
   input: EncerraDemandaInput,
-): Promise<DemandaEncerrada> {
+): Promise<PreparacaoDoEncerramento> {
   if (input.desfecho === "lost" && !input.motivo?.trim()) {
     throw new ApiError(
       422,
@@ -281,6 +282,29 @@ export async function encerraDemanda(
     patch.won_reason = input.motivo.trim();
   }
 
+  return { lead: lead as Record<string, unknown>, jaEstava: false, etapa: stage, patch };
+}
+
+type PreparacaoDoEncerramento =
+  | { lead: Record<string, unknown>; jaEstava: true }
+  | EncerramentoPreparado;
+
+export interface EncerramentoPreparado {
+  lead: Record<string, unknown>;
+  jaEstava: false;
+  etapa: { id: string; name: string };
+  patch: Record<string, unknown>;
+}
+
+export async function encerraDemanda(
+  supabase: SupabaseClient,
+  ctx: HandlerCtx,
+  input: EncerraDemandaInput,
+): Promise<DemandaEncerrada> {
+  const preparo = await preparaEncerramentoDemanda(supabase, ctx, input);
+  if (preparo.jaEstava) return preparo;
+  const { lead, patch } = preparo;
+
   const escrita = supabase
     .from("crm_leads")
     .update(patch)
@@ -315,6 +339,19 @@ export async function encerraDemanda(
     .eq("organization_id", ctx.organization_id)
     .maybeSingle();
   const finalLead = (fresh ?? lead) as Record<string, unknown>;
+  await registraEncerramentoDemanda(supabase, ctx, input, preparo, finalLead);
+  return { lead: finalLead, jaEstava: false };
+}
+
+/** Registra os efeitos do encerramento que já foi persistido. */
+export async function registraEncerramentoDemanda(
+  supabase: SupabaseClient,
+  ctx: HandlerCtx,
+  input: EncerraDemandaInput,
+  preparo: EncerramentoPreparado,
+  finalLead: Record<string, unknown>,
+): Promise<void> {
+  const { lead, etapa: stage } = preparo;
 
   // ── O FINANCEIRO DO FECHO (#3602, fatia 5) ─────────────────────────────────
   //
@@ -345,6 +382,24 @@ export async function encerraDemanda(
     userId: ctx.actor.type === "user" ? ctx.actor.id : null,
     origem: "lib/leads/encerramento.encerraDemanda",
     requestId: ctx.requestId,
+  });
+
+  // ── A PROPOSTA DE RETOMADA NÃO SOBREVIVE AO FECHO (#6517) ──────────────────
+  //
+  // Esta é a porta compartilhada dos fechos por botão (/win, /lose), clone,
+  // cold call, transferência entre funis, pós-entrada, pagamento, LGPD e MCP
+  // de retenção. NÃO passam por aqui, e fecham pelo gatilho do banco: o arrasto
+  // no quadro (`leads/[id]/move`), o lote (`leads/bulk`) e o `moveLeadHandler`
+  // (MCP `crm_move_lead_stage`, ações de automação, IA). Neles quem encerra a
+  // proposta é o gatilho `trg_crm_leads_encerra_reativacao_no_fecho` (migration
+  // 9777, #6716). Aqui ele já disparou no UPDATE acima, e esta chamada acha 0
+  // linhas: fica para o fecho não depender da ordem.
+  //
+  // Falha BAIXA dentro do próprio helper: o negócio já fechou e o fecho não
+  // pode ser desfeito porque a proposta não foi encerrada.
+  await encerraPropostaDeReativacao(supabase, {
+    organizationId: ctx.organization_id,
+    leadId: input.leadId,
   });
 
   // `fn_crm_lead_close_on_stage` atualiza o status e o trigger de eventos grava
@@ -411,5 +466,4 @@ export async function encerraDemanda(
     },
   });
 
-  return { lead: finalLead, jaEstava: false };
 }

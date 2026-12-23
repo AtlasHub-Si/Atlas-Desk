@@ -18,6 +18,7 @@ import { ApiError } from "@/lib/api/types";
 import { audit } from "@/lib/audit";
 import { criarRascunho, JANELA_MAXIMA_HORAS, TEXTO_MAXIMO } from "@/lib/inbox/rascunho-sugerido";
 import { VALIDADE_DO_LINK_DE_MIDIA_S } from "@/lib/messaging/media/link-temporario";
+import { assinarMidiaParaONavegador } from "@/lib/messaging/media/midia-no-navegador";
 import { getQueuePositions } from "@/lib/routing/queue";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { nomesDosAtendentesCom } from "@/lib/users/nome-do-atendente";
@@ -262,12 +263,33 @@ export const crmGetConversation: McpToolDefinition<typeof getInputShape> = {
     const queue_position = isInQueue(conv)
       ? ((await getQueuePositions(ctx.supabase, ctx.organizationId)).get(conv.id) ?? null)
       : null;
+    let last_inbound_message_id: string | null = null;
+    try {
+      const { data: ultimaInbound } = await ctx.supabase
+        .from("messages")
+        .select("id")
+        .eq("organization_id", ctx.organizationId)
+        .eq("conversation_id", conv.id)
+        .eq("direction", "inbound")
+        .neq("type", "reaction")
+        .order("sent_at", { ascending: false })
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      last_inbound_message_id = (ultimaInbound as { id?: string } | null)?.id ?? null;
+    } catch {
+      last_inbound_message_id = null;
+    }
     return {
       id: conv.id,
       contact_id: conv.contact_id,
       channel_session_id: conv.channel_session_id,
       channel: conv.channel,
       status: conv.status,
+      service_revision: conv.service_revision,
+      sector_id: conv.sector_id ?? null,
+      last_inbound_message_id,
       assigned_to_user_id: conv.assigned_to_user_id,
       assignee_kind: conv.assignee_kind,
       assigned_to_user_name: conv.assigned_to_user_id
@@ -300,9 +322,10 @@ export type MediaDoHistorico = {
    * `ready`: arquivo guardado; `pending`: a mensagem tem mídia mas o worker
    * ainda não a guardou (ou o link falhou) — quem consome tenta de novo depois;
    * `expired`: apagada pela retenção (o mesmo marcador que faz a rota de mídia
-   * responder 410); ausente no mapa = mensagem sem mídia.
+   * responder 410); `failed`: download falhou definitivamente no worker;
+   * ausente no mapa = mensagem sem mídia.
    */
-  status: "ready" | "pending" | "expired";
+  status: "ready" | "pending" | "expired" | "failed";
   signedUrl: string | null;
 };
 
@@ -310,12 +333,17 @@ type MensagemComMidia = {
   id: string;
   media_url?: string | null;
   media_storage_path?: string | null;
+  media_mime?: string | null;
   metadata?: Record<string, unknown> | null;
 };
 
 /** A mesma régua da rota de mídia: sem arquivo, sem endereço e com o marcador da retenção. */
 const expirou = (m: MensagemComMidia) =>
   !m.media_storage_path && !m.media_url && m.metadata?.media_status === "expired";
+
+/** Mídia cujo download no worker falhou definitivamente (última tentativa): sem arquivo guardado e com marcador de falha. */
+const falhou = (m: MensagemComMidia) =>
+  !m.media_storage_path && m.metadata?.media_status === "failed";
 
 /**
  * Para cada mensagem do histórico que carrega mídia, diz o estado e, com
@@ -328,15 +356,18 @@ export async function resolverMidiasDoHistorico(
   { comLink = true }: { comLink?: boolean } = {},
 ): Promise<Map<string, MediaDoHistorico>> {
   const out = new Map<string, MediaDoHistorico>();
-  const comMidia = messages.filter((m) => m.media_storage_path || m.media_url || expirou(m));
+  const comMidia = messages.filter(
+    (m) => m.media_storage_path || m.media_url || expirou(m) || falhou(m),
+  );
   if (comMidia.length === 0) return out;
 
-  const aAssinar: Array<{ id: string; caminho: string }> = [];
+  const aAssinar: Array<{ id: string; caminho: string; mime: string | null | undefined }> = [];
   for (const m of comMidia) {
     if (expirou(m)) out.set(m.id, { status: "expired", signedUrl: null });
+    else if (falhou(m)) out.set(m.id, { status: "failed", signedUrl: null });
     else if (!m.media_storage_path) out.set(m.id, { status: "pending", signedUrl: null });
     else if (!comLink) out.set(m.id, { status: "ready", signedUrl: null });
-    else aAssinar.push({ id: m.id, caminho: m.media_storage_path });
+    else aAssinar.push({ id: m.id, caminho: m.media_storage_path, mime: m.media_mime });
   }
   if (aAssinar.length === 0) return out;
 
@@ -344,15 +375,16 @@ export async function resolverMidiasDoHistorico(
   await Promise.all(
     aAssinar.map(async (m) => {
       try {
-        const { data, error } = await storage.createSignedUrl(
-          m.caminho,
-          VALIDADE_DO_LINK_DE_MIDIA_S,
-        );
+        // O link vai a quem chamou o token, e dele a qualquer navegador: a
+        // mesma regra das rotas de mídia (`midia-no-navegador`).
+        const assinada = await assinarMidiaParaONavegador(storage, m.caminho, VALIDADE_DO_LINK_DE_MIDIA_S, {
+          mime: m.mime,
+        });
         out.set(
           m.id,
-          error || !data?.signedUrl
+          "erro" in assinada
             ? { status: "pending", signedUrl: null }
-            : { status: "ready", signedUrl: data.signedUrl },
+            : { status: "ready", signedUrl: assinada.url },
         );
       } catch {
         out.set(m.id, { status: "pending", signedUrl: null });

@@ -33,9 +33,10 @@
   var SEPARADORES_DO_TELEFONE = /[\s().-]/g;
   var EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   var POLITICA_HTTP = /^https?:\/\/\S+$/i;
-  var ROTULOS = { nome: "Seu nome", telefone: "Seu telefone", email: "Seu e-mail" };
   var TIPOS = { nome: "text", telefone: "tel", email: "email" };
   var AUTOCOMPLETE = { nome: "name", telefone: "tel", email: "email" };
+  var ESTADOS_DO_ATENDIMENTO = ["sem_agente", "aberto", "fechado"];
+  var TAG_BCP47 = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$/;
 
   var ESTILO_VISITANTE = {
     alignSelf: "flex-end",
@@ -86,12 +87,101 @@
     return typeof valor === "string" ? valor.slice(0, LIMITE_CONTEXTO) : "";
   }
 
+  /**
+   * O que vai no corpo da PRIMEIRA mensagem: só os campos com valor. `href` e `referrer` entram
+   * só se forem texto não vazio; `utm` só se tiver alguma chave. Sem nenhum valor, nulo, e o
+   * corpo não leva o campo `contexto`.
+   */
+  function contextoParaEnvio(contexto) {
+    if (!contexto || typeof contexto !== "object") return null;
+    var saida = {};
+    if (typeof contexto.href === "string" && contexto.href !== "") saida.href = contexto.href;
+    if (typeof contexto.referrer === "string" && contexto.referrer !== "") {
+      saida.referrer = contexto.referrer;
+    }
+    if (contexto.utm && typeof contexto.utm === "object" && Object.keys(contexto.utm).length > 0) {
+      saida.utm = contexto.utm;
+    }
+    return Object.keys(saida).length > 0 ? saida : null;
+  }
+
   /** Só aceita a mensagem da página que embute a janela, com tipo `contexto`. */
   function aceitarMensagemDoPai(evento, pai) {
     var referencia = pai || window.parent;
     if (!evento || !referencia || evento.source !== referencia) return false;
     var dados = evento.data;
     return !!dados && typeof dados === "object" && dados.tipo === "contexto";
+  }
+
+  /**
+   * Lê o `atendimento` da resposta de sessão. Fora do formato (estado desconhecido, `abre_em`
+   * que não é data, `aviso` que não é texto não vazio), o campo inteiro é ignorado: nulo.
+   */
+  function lerAtendimento(bruto) {
+    if (!bruto || typeof bruto !== "object") return null;
+    if (ESTADOS_DO_ATENDIMENTO.indexOf(bruto.estado) === -1) return null;
+    var abreEm = bruto.abre_em;
+    if (abreEm !== null && (typeof abreEm !== "string" || isNaN(new Date(abreEm).getTime()))) {
+      return null;
+    }
+    var aviso = bruto.aviso;
+    if (aviso !== null && (typeof aviso !== "string" || aviso.trim() === "")) return null;
+    return { estado: bruto.estado, abreEm: abreEm, aviso: aviso };
+  }
+
+  /*
+   * O idioma da janela. O servidor manda em `#webchat-config` o `idioma` (etiqueta BCP-47) e os
+   * `textos`: a frase em português do Brasil, como está escrita aqui, e a tradução no idioma da
+   * organização (lib/channels/webchat/textos-da-janela.ts). Frase sem tradução sai como está, então
+   * a janela nunca mostra uma chave crua. `iniciar` preenche os dois a cada carga.
+   */
+  var TEXTOS = {};
+  var IDIOMA = "pt-BR";
+
+  function definirIdioma(config) {
+    var textos = config && config.textos;
+    TEXTOS = textos && typeof textos === "object" && !Array.isArray(textos) ? textos : {};
+    var tag = config && config.idioma;
+    IDIOMA = typeof tag === "string" && TAG_BCP47.test(tag) ? tag : "pt-BR";
+  }
+
+  /** A frase no idioma da janela; `{marcadores}` trocados numa passada só. */
+  function t(frase, valores) {
+    var texto =
+      Object.prototype.hasOwnProperty.call(TEXTOS, frase) && typeof TEXTOS[frase] === "string"
+        ? TEXTOS[frase]
+        : frase;
+    if (!valores) return texto;
+    return texto.replace(/\{([A-Za-z_]+)\}/g, function (marcador, nome) {
+      return Object.prototype.hasOwnProperty.call(valores, nome) ? String(valores[nome]) : marcador;
+    });
+  }
+
+  function rotuloDoCampo(campo) {
+    if (campo === "nome") return t("Seu nome");
+    if (campo === "telefone") return t("Seu telefone");
+    return t("Seu e-mail");
+  }
+
+  function doisDigitos(numero) {
+    return numero < 10 ? "0" + numero : String(numero);
+  }
+
+  /** Quando o atendimento volta, no relógio do aparelho. Sem data válida, o texto sem hora. */
+  function textoDaVolta(abreEm) {
+    var data = abreEm ? new Date(abreEm) : null;
+    if (!data || isNaN(data.getTime())) {
+      return t(
+        "Estamos fora do horário de atendimento. Deixe sua mensagem que respondemos assim que voltarmos.",
+      );
+    }
+    return t(
+      "Estamos fora do horário de atendimento. Voltamos às {hora} de {data} (no horário do seu aparelho).",
+      {
+        hora: doisDigitos(data.getHours()) + ":" + doisDigitos(data.getMinutes()),
+        data: doisDigitos(data.getDate()) + "/" + doisDigitos(data.getMonth() + 1),
+      },
+    );
   }
 
   /**
@@ -143,26 +233,27 @@
       if (campo === "telefone") {
         var limpo = bruto.replace(SEPARADORES_DO_TELEFONE, "");
         if (limpo === "") {
-          if (obrigatorio) erros[campo] = "Informe seu telefone.";
+          if (obrigatorio) erros[campo] = t("Informe seu telefone.");
         } else if (!TELEFONE_INTERNACIONAL.test(limpo)) {
-          erros[campo] =
-            "Use o telefone com + e o código do país, por exemplo +55 11 99999-9999.";
+          erros[campo] = t(
+            "Use o telefone com + e o código do país, por exemplo +55 11 99999-9999.",
+          );
         } else {
           contato.telefone = limpo;
         }
       } else if (campo === "email") {
         if (bruto === "") {
-          if (obrigatorio) erros[campo] = "Informe seu e-mail.";
+          if (obrigatorio) erros[campo] = t("Informe seu e-mail.");
         } else if (!EMAIL.test(bruto) || bruto.length > LIMITES_COLETA.email) {
-          erros[campo] = "E-mail em formato inválido.";
+          erros[campo] = t("E-mail em formato inválido.");
         } else {
           contato.email = bruto;
         }
       } else {
         if (bruto === "") {
-          if (obrigatorio) erros[campo] = "Informe seu nome.";
+          if (obrigatorio) erros[campo] = t("Informe seu nome.");
         } else if (bruto.length > LIMITES_COLETA.nome) {
-          erros[campo] = "Nome muito longo: máximo de 120 caracteres.";
+          erros[campo] = t("Nome muito longo: máximo de 120 caracteres.");
         } else {
           contato.nome = bruto;
         }
@@ -322,7 +413,11 @@
   function horaLocal(em) {
     var data = em ? new Date(em) : new Date();
     if (isNaN(data.getTime())) return "";
-    return data.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    try {
+      return data.toLocaleTimeString(IDIOMA, { hour: "2-digit", minute: "2-digit" });
+    } catch (erro) {
+      return data.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    }
   }
 
   function criarLinha(doc, tipo, texto, hora) {
@@ -441,9 +536,14 @@
       valoresColeta: null,
       // Nenhum envio deu 2xx nesta carga da janela: um 422 agora é o da primeira mensagem.
       cargaComEnvioOk: false,
+      // Atendimento devolvido pela sessão (ou nulo). Cada aviso de horário sai uma vez por carga.
+      atendimento: null,
+      avisoForaMostrado: false,
+      avisoSemAgenteMostrado: false,
     };
     var configLida = lerConfig(ui.configNo);
     var config = configLida || {};
+    definirIdioma(config);
     var chave = chaveDoCaminho(caminho);
     var recebidos = {};
     var respostasRapidasMostradas = false;
@@ -498,7 +598,7 @@
     }
 
     function setReconectando(ligado) {
-      mostrarStatus(ligado ? "Reconectando…" : "");
+      mostrarStatus(ligado ? t("Reconectando…") : "");
     }
 
     function atualizarControles() {
@@ -549,7 +649,8 @@
 
     function mostrarPasso(comAviso) {
       ui.passo.textContent = "";
-      estilo(ui.passo, { display: "block", padding: ".8rem", borderTop: "1px solid #e5e7eb" });
+      // Mesma margem do cabeçalho (1rem), para o botão não colar na borda de baixo.
+      estilo(ui.passo, { display: "block", padding: "1rem", borderTop: "1px solid #e5e7eb" });
       if (comAviso) ui.passo.appendChild(ui.aviso);
     }
 
@@ -557,7 +658,7 @@
       if (estado.encerrado) return;
       estado.encerrado = true;
       mostrarPasso(false);
-      var aviso = criar(doc, "p", null, "Chat indisponível");
+      var aviso = criar(doc, "p", null, t("Chat indisponível"));
       aviso.setAttribute("role", "status");
       estilo(aviso, { margin: "0", color: "#4b5563" });
       ui.passo.appendChild(aviso);
@@ -576,18 +677,19 @@
       var nome =
         typeof controlador.razaoSocial === "string" && controlador.razaoSocial !== ""
           ? controlador.razaoSocial
-          : (ui.marca && ui.marca.textContent) || "o responsável por este site";
+          : (ui.marca && ui.marca.textContent) || t("o responsável por este site");
       aviso.appendChild(
         doc.createTextNode(
-          "Ao enviar a primeira mensagem, você concorda com o tratamento dos seus dados por ",
+          t("Ao enviar a primeira mensagem, você concorda com o tratamento dos seus dados por") + " ",
         ),
       );
       aviso.appendChild(criar(doc, "strong", null, nome));
-      aviso.appendChild(doc.createTextNode("."));
+      // "Exemplo, Lda." já termina a frase: sem isto, a janela escrevia "Lda..".
+      if (nome.charAt(nome.length - 1) !== ".") aviso.appendChild(doc.createTextNode("."));
       var politica = controlador.politicaUrl;
       if (typeof politica === "string" && POLITICA_HTTP.test(politica)) {
         aviso.appendChild(doc.createTextNode(" "));
-        var link = criar(doc, "a", null, "Política de privacidade");
+        var link = criar(doc, "a", null, t("Política de privacidade"));
         link.setAttribute("href", politica);
         link.setAttribute("target", "_blank");
         link.setAttribute("rel", "noopener noreferrer");
@@ -605,7 +707,7 @@
     function telaAceite() {
       estilo(ui.rodape, { display: "none" });
       mostrarPasso(true);
-      var botao = botaoPrimario(doc, "Aceitar e continuar");
+      var botao = botaoPrimario(doc, t("Aceitar e continuar"));
       botao.addEventListener("click", function () {
         if (temCamposDeColeta()) telaColeta();
         else telaConversa();
@@ -635,7 +737,7 @@
           doc,
           "label",
           null,
-          ROTULOS[campo] + (modo === "obrigatorio" ? " (obrigatório)" : ""),
+          rotuloDoCampo(campo) + (modo === "obrigatorio" ? " " + t("(obrigatório)") : ""),
         );
         rotulo.setAttribute("for", id);
         var entrada = criar(doc, "input", null, null);
@@ -660,7 +762,7 @@
         formulario.appendChild(bloco);
       });
 
-      var continuar = botaoPrimario(doc, "Continuar");
+      var continuar = botaoPrimario(doc, t("Continuar"));
       continuar.type = "submit";
       formulario.appendChild(continuar);
 
@@ -675,6 +777,8 @@
         var primeiroComErro = null;
         campos.forEach(function (campo) {
           erros[campo].textContent = resultado.erros[campo] || "";
+          if (resultado.erros[campo]) entradas[campo].setAttribute("aria-invalid", "true");
+          else entradas[campo].removeAttribute("aria-invalid");
           if (resultado.erros[campo] && primeiroComErro === null) primeiroComErro = entradas[campo];
         });
         if (!resultado.ok) {
@@ -706,6 +810,26 @@
         estado.fluxoIniciado = true;
         assinarRespostas();
       }
+      mostrarAvisoDeForaDoHorario();
+    }
+
+    /** Fora do horário: uma linha de atendente por carga, com o aviso do agente ou o texto padrão. */
+    function mostrarAvisoDeForaDoHorario() {
+      var at = estado.atendimento;
+      if (!at || at.estado !== "fechado" || estado.avisoForaMostrado) return;
+      estado.avisoForaMostrado = true;
+      var texto = at.aviso !== null ? at.aviso : textoDaVolta(at.abreEm);
+      adicionarLinha(criarLinha(doc, "atendente", texto, ""));
+    }
+
+    /** Sem agente: depois da primeira mensagem aceita, uma linha de atendente por carga. */
+    function mostrarAvisoSemAgente() {
+      var at = estado.atendimento;
+      if (!at || at.estado !== "sem_agente" || estado.avisoSemAgenteMostrado) return;
+      estado.avisoSemAgenteMostrado = true;
+      adicionarLinha(
+        criarLinha(doc, "atendente", t("Recebemos sua mensagem. Nossa equipe responde por aqui."), ""),
+      );
     }
 
     /** 422 na primeira mensagem: volta à coleta com o que foi digitado, ou ao aviso se não há campos. */
@@ -737,10 +861,10 @@
       var falhou = m.estado === "falhou";
       m.estadoEl.textContent =
         m.estado === "enviada"
-          ? "enviada"
+          ? t("enviada")
           : falhou
-            ? "não enviada — tentar de novo"
-            : "enviando";
+            ? t("não enviada — tentar de novo")
+            : t("enviando");
       m.estadoEl.tabIndex = falhou ? 0 : -1;
       if (falhou) m.estadoEl.setAttribute("role", "button");
       else m.estadoEl.removeAttribute("role");
@@ -763,6 +887,8 @@
       if (!estado.primeiraEnviada) {
         corpo.aceite = { versao: config.versaoDoAviso };
         if (estado.contato) corpo.contato = estado.contato;
+        var contexto = contextoParaEnvio(estado.contexto);
+        if (contexto) corpo.contexto = contexto;
       }
 
       pedirJson(ROTA_MENSAGENS, "POST", corpo, estado.token).then(
@@ -774,6 +900,7 @@
             atualizarEstado(m);
             estado.primeiraEnviada = true;
             estado.cargaComEnvioOk = true;
+            mostrarAvisoSemAgente();
             gravarFlagIniciada(armazenamento, chave);
             var novo = r.corpo && r.corpo.data && r.corpo.data.token_novo;
             if (typeof novo === "string" && novo !== "") trocarToken(novo);
@@ -797,12 +924,12 @@
             // aceite de novo; o reenvio usa o mesmo mensagem_id (ultimaFalha).
             apagarFlagIniciada(armazenamento, chave);
             estado.primeiraEnviada = false;
-            mostrarStatus("Confira os dados e tente de novo.");
+            mostrarStatus(t("Confira os dados e tente de novo."));
             voltarParaPreenchimento();
             return;
           }
           if (r.status === 429) {
-            mostrarStatus("Muitas mensagens em pouco tempo. Vou tentar de novo em instantes.");
+            mostrarStatus(t("Muitas mensagens em pouco tempo. Vou tentar de novo em instantes."));
             agendar(function () {
               if (m.estado === "falhou") enviarMensagem(m);
             }, r.esperaMs);
@@ -810,8 +937,8 @@
           }
           mostrarStatus(
             r.status === 422
-              ? "Confira os dados e tente de novo."
-              : "Não consegui enviar. Tente de novo.",
+              ? t("Confira os dados e tente de novo.")
+              : t("Não consegui enviar. Tente de novo."),
           );
         },
         function () {
@@ -820,7 +947,7 @@
           m.estado = "falhou";
           atualizarEstado(m);
           estado.ultimaFalha = m;
-          mostrarStatus("Sem conexão. Tente de novo.");
+          mostrarStatus(t("Sem conexão. Tente de novo."));
         },
       );
     }
@@ -831,8 +958,10 @@
       if (!resultado.ok) {
         mostrarStatus(
           resultado.motivo === "vazio"
-            ? "Digite uma mensagem para enviar."
-            : "A mensagem passou de " + LIMITE_TEXTO + " caracteres. Encurte o texto para enviar.",
+            ? t("Digite uma mensagem para enviar.")
+            : t("A mensagem passou de {limite} caracteres. Encurte o texto para enviar.", {
+                limite: LIMITE_TEXTO,
+              }),
         );
         return;
       }
@@ -918,6 +1047,7 @@
           var dados = r.corpo && r.corpo.data;
           if (!r.ok || !dados || typeof dados.token !== "string") throw new Error("sessao");
           trocarToken(dados.token);
+          estado.atendimento = lerAtendimento(dados.atendimento);
           estado.tentativas = 0;
           setReconectando(false);
           // Visitante que já teve a primeira mensagem aceita (flag e token) vai direto à conversa.
@@ -950,7 +1080,7 @@
 
     var fechar = criar(doc, "button", null, "×");
     fechar.type = "button";
-    fechar.setAttribute("aria-label", "Fechar chat");
+    fechar.setAttribute("aria-label", t("Fechar chat"));
     estilo(fechar, {
       marginLeft: "auto",
       background: "transparent",
@@ -997,7 +1127,7 @@
     }
 
     mostrarPasso(false);
-    ui.passo.appendChild(criar(doc, "p", null, "Conectando…"));
+    ui.passo.appendChild(criar(doc, "p", null, t("Conectando…")));
 
     estado.token = lerTokenGuardado(armazenamento, chave);
     // Pula aviso e coleta só com a flag E com token: sem um dos dois, o aceite é pedido de novo.
